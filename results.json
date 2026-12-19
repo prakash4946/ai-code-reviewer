@@ -1,0 +1,155 @@
+{
+  "data": "labelled synthetic snippets (labels by intent, see src/dataset.py)",
+  "n_snippets": 26,
+  "scoring_unit": "(snippet, rule) pair",
+  "overall": {
+    "tp": 21,
+    "fp": 2,
+    "fn": 0,
+    "precision": 0.913,
+    "recall": 1.0,
+    "f1": 0.9545
+  },
+  "per_rule": {
+    "bare-except": {
+      "tp": 2,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0
+    },
+    "broad-except": {
+      "tp": 1,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0
+    },
+    "dangerous-call": {
+      "tp": 3,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0
+    },
+    "debug-print": {
+      "tp": 2,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0
+    },
+    "long-function": {
+      "tp": 1,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0
+    },
+    "missing-docstring": {
+      "tp": 2,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0
+    },
+    "mutable-default-arg": {
+      "tp": 3,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0
+    },
+    "none-comparison": {
+      "tp": 1,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0
+    },
+    "shadow-builtin": {
+      "tp": 2,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0
+    },
+    "too-many-args": {
+      "tp": 1,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0
+    },
+    "unused-import": {
+      "tp": 2,
+      "fp": 2,
+      "fn": 0,
+      "precision": 0.5,
+      "recall": 1.0
+    },
+    "wildcard-import": {
+      "tp": 1,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0
+    }
+  },
+  "false_positives": [
+    {
+      "snippet": "annotation_string_use",
+      "rule": "unused-import"
+    },
+    {
+      "snippet": "side_effect_import",
+      "rule": "unused-import"
+    }
+  ],
+  "false_negatives": [],
+  "example_findings_multiple_issues": [
+    {
+      "rule": "unused-import",
+      "severity": "warning",
+      "line": 1,
+      "message": "imported name 're' is never used",
+      "filename": "multiple_issues.py"
+    },
+    {
+      "rule": "missing-docstring",
+      "severity": "info",
+      "line": 4,
+      "message": "public function 'parse' has no docstring",
+      "filename": "multiple_issues.py"
+    },
+    {
+      "rule": "mutable-default-arg",
+      "severity": "error",
+      "line": 4,
+      "message": "mutable default argument in 'parse' is shared across calls; use None and create inside",
+      "filename": "multiple_issues.py"
+    },
+    {
+      "rule": "dangerous-call",
+      "severity": "error",
+      "line": 6,
+      "message": "eval() executes arbitrary code; use a parser (e.g. ast.literal_eval) instead",
+      "filename": "multiple_issues.py"
+    },
+    {
+      "rule": "bare-except",
+      "severity": "error",
+      "line": 7,
+      "message": "bare 'except:' also catches KeyboardInterrupt/SystemExit",
+      "filename": "multiple_issues.py"
+    },
+    {
+      "rule": "debug-print",
+      "severity": "info",
+      "line": 8,
+      "message": "print() in library code; use logging instead",
+      "filename": "multiple_issues.py"
+    }
+  ],
+  "llm_layer": "defined in src/llm_interface.py, not used in this demo"
+}

@@ -133,7 +133,7 @@
       "rule": "dangerous-call",
       "severity": "error",
       "line": 6,
-      "message": "eval() executes arbitrary code; use a parser (e.g. ast.literal_eval) instead",
+      "message": "builtins.eval() executes arbitrary code; use a safe alternative (e.g. ast.literal_eval, json, or subprocess without a shell) instead",
       "filename": "multiple_issues.py"
     },
     {

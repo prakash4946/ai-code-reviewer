@@ -17,11 +17,34 @@ SEVERITIES = {
     "too-many-args": "warning", "dangerous-call": "error",
     "shadow-builtin": "warning", "missing-docstring": "info",
     "debug-print": "info", "none-comparison": "warning",
-    "syntax-error": "error",
+    "syntax-error": "error", "input-too-large": "error",
+    "recursion-error": "error",
 }
 BUILTINS = {"list", "dict", "set", "str", "int", "float", "bool", "type",
             "id", "input", "format", "range", "object", "sum", "min", "max"}
-DANGEROUS = {"eval", "exec", "__import__"}
+DANGEROUS = {"eval", "exec", "__import__", "compile"}
+# Canonical dotted call -> why it is dangerous.
+DANGEROUS_DOTTED = {
+    "builtins.eval": "executes arbitrary code",
+    "builtins.exec": "executes arbitrary code",
+    "builtins.__import__": "imports arbitrary modules",
+    "builtins.compile": "compiles arbitrary code for execution",
+    "os.system": "runs a shell command",
+    "os.popen": "runs a shell command",
+    "pickle.load": "deserialises untrusted data (code execution)",
+    "pickle.loads": "deserialises untrusted data (code execution)",
+    "subprocess.getoutput": "runs a shell command",
+    "subprocess.getstatusoutput": "runs a shell command",
+}
+# from <module> import <name> bindings that are dangerous under any alias.
+DANGEROUS_IMPORTS = {
+    ("builtins", "eval"), ("builtins", "exec"),
+    ("builtins", "__import__"), ("builtins", "compile"),
+    ("os", "system"), ("os", "popen"),
+    ("pickle", "load"), ("pickle", "loads"),
+}
+SUBPROCESS_FUNCS = {"run", "call", "check_call", "check_output", "Popen"}
+MAX_SOURCE_CHARS = 200_000
 
 
 @dataclass(frozen=True)
@@ -40,6 +63,7 @@ class Finding:
 class ReviewConfig:
     max_function_lines: int = 25
     max_args: int = 5
+    max_source_chars: int = MAX_SOURCE_CHARS
 
 
 class _Visitor(ast.NodeVisitor):
@@ -48,6 +72,8 @@ class _Visitor(ast.NodeVisitor):
         self.findings: list[Finding] = []
         self.imports: list[tuple[str, int]] = []   # (bound name, line)
         self.used_names: set[str] = set()
+        self.module_aliases: dict[str, str] = {}   # local name -> real module
+        self.call_aliases: dict[str, str] = {}     # local name -> canonical call
 
     def _add(self, rule: str, line: int, message: str) -> None:
         self.findings.append(Finding(rule, SEVERITIES[rule], line, message, self.filename))
@@ -64,7 +90,10 @@ class _Visitor(ast.NodeVisitor):
     # -- imports ------------------------------------------------------------
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
-            self.imports.append((alias.asname or alias.name.split(".")[0], node.lineno))
+            bound = alias.asname or alias.name.split(".")[0]
+            self.imports.append((bound, node.lineno))
+            # `import os.path as p` binds p->os.path; `import os.path` binds os->os.
+            self.module_aliases[bound] = alias.name if alias.asname else bound
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         for alias in node.names:
@@ -72,7 +101,17 @@ class _Visitor(ast.NodeVisitor):
                 self._add("wildcard-import", node.lineno,
                           f"wildcard import from {node.module!r} hides names")
             else:
-                self.imports.append((alias.asname or alias.name, node.lineno))
+                bound = alias.asname or alias.name
+                self.imports.append((bound, node.lineno))
+                if (node.module, alias.name) in DANGEROUS_IMPORTS:
+                    self.call_aliases[bound] = f"{node.module}.{alias.name}"
+                elif node.module == "yaml" and alias.name == "load":
+                    self.call_aliases[bound] = "yaml.load"
+                elif node.module == "subprocess" and alias.name in SUBPROCESS_FUNCS:
+                    self.call_aliases[bound] = f"subprocess.{alias.name}"
+                elif node.module:
+                    # e.g. `from os import path as p` -> p resolves as os.path
+                    self.module_aliases[bound] = f"{node.module}.{alias.name}"
 
     # -- functions ----------------------------------------------------------
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
@@ -124,15 +163,73 @@ class _Visitor(ast.NodeVisitor):
                       f"broad 'except {node.type.id}' may hide bugs; catch specific errors")
         self.generic_visit(node)
 
+    # -- dangerous-call resolution ------------------------------------------
+    def _dotted(self, node) -> str | None:
+        """Resolve Name/Attribute chain to a canonical dotted path."""
+        parts = []
+        while isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        if not isinstance(node, ast.Name):
+            return None
+        root = self.module_aliases.get(node.id, node.id)
+        return ".".join([root, *reversed(parts)])
+
+    def _getattr_target(self, node) -> str | None:
+        """getattr(builtins, 'eval') -> 'builtins.eval' (constant attr only)."""
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == "getattr" and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)):
+            return None
+        base = self._dotted(node.args[0])
+        return f"{base}.{node.args[1].value}" if base else None
+
+    def _canonical_call(self, func) -> str | None:
+        if isinstance(func, ast.Name):
+            if func.id in self.call_aliases:
+                return self.call_aliases[func.id]
+            return f"builtins.{func.id}" if func.id in DANGEROUS else None
+        if isinstance(func, ast.Attribute):
+            return self._dotted(func)
+        if isinstance(func, ast.Call):  # getattr(builtins, 'eval')(...)
+            return self._getattr_target(func)
+        return None
+
+    @staticmethod
+    def _shell_true(node: ast.Call) -> bool:
+        return any(kw.arg == "shell" and isinstance(kw.value, ast.Constant)
+                   and kw.value.value is True for kw in node.keywords)
+
+    @staticmethod
+    def _yaml_uses_safe_loader(node: ast.Call) -> bool:
+        loader = next((kw.value for kw in node.keywords if kw.arg == "Loader"), None)
+        if loader is None and len(node.args) >= 2:
+            loader = node.args[1]
+        name = (loader.attr if isinstance(loader, ast.Attribute)
+                else loader.id if isinstance(loader, ast.Name) else None)
+        return name in ("SafeLoader", "CSafeLoader")
+
     def visit_Call(self, node: ast.Call) -> None:
-        if isinstance(node.func, ast.Name):
-            if node.func.id in DANGEROUS:
-                self._add("dangerous-call", node.lineno,
-                          f"{node.func.id}() executes arbitrary code; "
-                          "use a parser (e.g. ast.literal_eval) instead")
-            elif node.func.id == "print":
-                self._add("debug-print", node.lineno,
-                          "print() in library code; use logging instead")
+        canonical = self._canonical_call(node.func)
+        if canonical in DANGEROUS_DOTTED:
+            self._add("dangerous-call", node.lineno,
+                      f"{canonical}() {DANGEROUS_DOTTED[canonical]}; "
+                      "use a safe alternative (e.g. ast.literal_eval, "
+                      "json, or subprocess without a shell) instead")
+        elif canonical == "yaml.load" and not self._yaml_uses_safe_loader(node):
+            self._add("dangerous-call", node.lineno,
+                      "yaml.load() without SafeLoader can construct arbitrary "
+                      "Python objects; use yaml.safe_load() instead")
+        elif (canonical or "").startswith("subprocess.") \
+                and canonical.rsplit(".", 1)[-1] in SUBPROCESS_FUNCS \
+                and self._shell_true(node):
+            self._add("dangerous-call", node.lineno,
+                      f"{canonical}(..., shell=True) runs a shell command; "
+                      "pass an argument list with shell=False instead")
+        elif isinstance(node.func, ast.Name) and node.func.id == "print":
+            self._add("debug-print", node.lineno,
+                      "print() in library code; use logging instead")
         self.generic_visit(node)
 
     def visit_Assign(self, node: ast.Assign) -> None:
@@ -145,6 +242,24 @@ class _Visitor(ast.NodeVisitor):
                 for elt in node.value.elts:
                     if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
                         self.used_names.add(elt.value)
+        # Simple aliasing: e = eval / run = os.system /
+        # e = getattr(builtins, "eval") -- later e() is still dangerous.
+        canonical = self._canonical_call(node.value) or self._getattr_target(node.value)
+        if canonical and (canonical in DANGEROUS_DOTTED
+                          or canonical == "yaml.load"
+                          or (canonical.startswith("subprocess.")
+                              and canonical.rsplit(".", 1)[-1] in SUBPROCESS_FUNCS)):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    self.call_aliases[target.id] = canonical
+        self.generic_visit(node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        if node.value is not None and isinstance(node.target, ast.Name):
+            canonical = (self._canonical_call(node.value)
+                         or self._getattr_target(node.value))
+            if canonical in DANGEROUS_DOTTED or canonical == "yaml.load":
+                self.call_aliases[node.target.id] = canonical
         self.generic_visit(node)
 
     def visit_Compare(self, node: ast.Compare) -> None:
@@ -169,13 +284,22 @@ class CodeReviewer:
         self.config = config or ReviewConfig()
 
     def review(self, source: str, filename: str = "<snippet>") -> list[Finding]:
+        limit = max(1, self.config.max_source_chars)
+        if len(source) > limit:
+            return [Finding("input-too-large", "error", 1,
+                            f"source is {len(source)} chars (limit {limit}); "
+                            "split the file or raise max_source_chars", filename)]
         try:
             tree = ast.parse(source, filename=filename)
+            visitor = _Visitor(self.config, filename)
+            visitor.visit(tree)
         except SyntaxError as exc:
             return [Finding("syntax-error", "error", exc.lineno or 1,
                             f"cannot parse: {exc.msg}", filename)]
-        visitor = _Visitor(self.config, filename)
-        visitor.visit(tree)
+        except RecursionError:
+            return [Finding("recursion-error", "error", 1,
+                            "source is nested too deeply to analyse safely",
+                            filename)]
         return visitor.finish()
 
     def review_dicts(self, source: str, filename: str = "<snippet>") -> list[dict]:
